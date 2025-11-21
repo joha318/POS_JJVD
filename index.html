@@ -1,0 +1,866 @@
+import { ChangeDetectionStrategy, Component, computed, signal, OnInit, OnDestroy } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { FormsModule } from '@angular/forms';
+import { initializeApp, FirebaseApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, Auth, Unsubscribe as AuthUnsubscribe } from 'firebase/auth';
+import { 
+  getFirestore, Firestore, 
+  collection, doc, setDoc, getDocs, updateDoc, deleteDoc, onSnapshot, 
+  query, Unsubscribe as FirestoreUnsubscribe 
+} from 'firebase/firestore';
+
+// Definición de tipos de datos
+
+/** Estado de la mesa */
+type TableStatus = 'Available' | 'Occupied' | 'NeedsPayment';
+
+interface Table {
+  id: number;
+  name: string;
+  status: TableStatus;
+  orderId: string | null;
+}
+
+interface MenuItem {
+  id: string; // ID de Firestore para Menu
+  name: string;
+  price: number;
+  inventory: number; // Nivel de inventario
+}
+
+interface OrderItem extends MenuItem {
+  quantity: number;
+}
+
+interface Order {
+  id: string; // ID de Firestore para Order
+  tableId: number;
+  items: OrderItem[];
+  discount: number; // Descuento en porcentaje (0 a 100)
+  total: number;
+  subtotal: number;
+  tax: number;
+}
+
+// --- CLASE SIMULADA DE BACKEND (Lógica de Negocio Centralizada) ---
+// Esta clase contiene las reglas de negocio y las interacciones con Firestore (la DB).
+
+class PosBackendService {
+  private readonly TAX_RATE = 0.15; // 15% de IVA
+  private readonly APP_ID: string;
+
+  constructor() {
+    this.APP_ID = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+  }
+  
+  // Rutas de las colecciones públicas
+  private getMenuCollectionRef(db: Firestore) {
+    return collection(db, `artifacts/${this.APP_ID}/public/data/menu`);
+  }
+  private getTablesCollectionRef(db: Firestore) {
+    return collection(db, `artifacts/${this.APP_ID}/public/data/tables`);
+  }
+  private getOrdersCollectionRef(db: Firestore) {
+    return collection(db, `artifacts/${this.APP_ID}/public/data/orders`);
+  }
+  
+  private generateOrderId(): string {
+    const timestamp = Date.now().toString(36);
+    const random = Math.random().toString(36).substring(2, 6);
+    return `ORD-${timestamp}-${random}`.toUpperCase();
+  }
+
+  // --- LÓGICA DE NEGOCIO: CÁLCULOS ---
+
+  public calculateOrderTotals(items: OrderItem[], discount: number = 0): { subtotal: number, tax: number, total: number } {
+    const baseSubtotal = items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+    
+    const discountRate = discount / 100;
+    const discountedSubtotal = baseSubtotal * (1 - discountRate);
+
+    const tax = discountedSubtotal * this.TAX_RATE;
+    const total = discountedSubtotal + tax;
+
+    // Redondear para evitar problemas de coma flotante
+    return {
+      subtotal: parseFloat(baseSubtotal.toFixed(2)),
+      tax: parseFloat(tax.toFixed(2)),
+      total: parseFloat(total.toFixed(2))
+    };
+  }
+
+  // --- LÓGICA DE NEGOCIO: GESTIÓN DE INVENTARIO Y PEDIDOS (ASÍNCRONO) ---
+  
+  /**
+   * Actualiza el inventario en Firestore.
+   */
+  private async updateInventory(db: Firestore, itemId: string, change: number): Promise<boolean> {
+    const itemRef = doc(this.getMenuCollectionRef(db), itemId);
+    
+    try {
+      // Simulación de una transacción: Leer el estado actual y actualizar
+      // Nota: En un backend real, usarías una transacción para garantizar atomicidad.
+      const menuSnapshot = await getDocs(this.getMenuCollectionRef(db));
+      const currentItem = menuSnapshot.docs.find(d => d.id === itemId);
+      
+      if (!currentItem) return false;
+      const currentInventory = currentItem.data()['inventory'] as number;
+      
+      const newInventory = currentInventory + change;
+
+      if (newInventory < 0) {
+        console.error(`INVENTARIO: No hay suficiente stock para el ítem ${itemId}. Disponible: ${currentInventory}`);
+        return false;
+      }
+
+      await updateDoc(itemRef, { inventory: newInventory });
+      return true;
+    } catch (e) {
+      console.error("Error al actualizar inventario:", e);
+      return false;
+    }
+  }
+
+  /**
+   * PROCESO DE AÑADIR/ACTUALIZAR ÍTEM (PERSISTENCIA)
+   */
+  public async updateOrder(
+    db: Firestore, 
+    table: Table, 
+    menuItem: MenuItem, 
+    orders: {[key: string]: Order}, 
+    action: 'add' | 'remove' | 'setDiscount', 
+    discountValue?: number
+  ): Promise<{ success: boolean, newOrderId: string | null, message: string }> {
+    
+    let orderId = table.orderId;
+    let order = orderId ? {...orders[orderId]} : undefined;
+    
+    if (action === 'setDiscount' && discountValue !== undefined) {
+      if (!order) return { success: false, newOrderId: null, message: "No hay pedido activo para aplicar el descuento." };
+      
+      order.discount = Math.max(0, Math.min(100, discountValue));
+      const totals = this.calculateOrderTotals(order.items, order.discount);
+      order = { ...order, ...totals };
+      await setDoc(doc(this.getOrdersCollectionRef(db), orderId!), order);
+      return { success: true, newOrderId: null, message: `Descuento de ${order.discount}% aplicado.` };
+
+    } else if (action === 'add') {
+      
+      // 1. Verificar y decrementar inventario
+      const inventorySuccess = await this.updateInventory(db, menuItem.id, -1);
+      if (!inventorySuccess) {
+          return { success: false, newOrderId: null, message: `Error: Sin inventario suficiente para "${menuItem.name}".` };
+      }
+
+      // 2. Preparar el pedido
+      let newOrderId: string | null = null;
+      if (!order) {
+        newOrderId = this.generateOrderId();
+        orderId = newOrderId;
+        order = {
+          id: orderId,
+          tableId: table.id,
+          items: [],
+          discount: 0,
+          subtotal: 0,
+          tax: 0,
+          total: 0
+        };
+      }
+      
+      // 3. Añadir ítem
+      const existingItemIndex = order.items.findIndex(i => i.id === menuItem.id);
+      if (existingItemIndex > -1) {
+        order.items = order.items.map((item, index) =>
+          index === existingItemIndex ? { ...item, quantity: item.quantity + 1 } : item
+        );
+      } else {
+        order.items = [...order.items, { ...menuItem, quantity: 1 }];
+      }
+
+      // 4. Recalcular y guardar
+      const totals = this.calculateOrderTotals(order.items, order.discount);
+      order = { ...order, ...totals };
+      await setDoc(doc(this.getOrdersCollectionRef(db), orderId!), order);
+      
+      // 5. Actualizar el estado de la mesa si es nuevo
+      if (newOrderId) {
+        await updateDoc(doc(this.getTablesCollectionRef(db), table.id.toString()), { status: 'Occupied', orderId: newOrderId });
+      }
+      return { success: true, newOrderId: newOrderId, message: `"${menuItem.name}" añadido al pedido.` };
+
+    } else if (action === 'remove') {
+      if (!order) return { success: false, newOrderId: null, message: "No hay pedido activo para remover ítems." };
+      
+      const existingItemIndex = order.items.findIndex(i => i.id === menuItem.id);
+      if (existingItemIndex > -1) {
+          const item = order.items[existingItemIndex];
+          
+          // 1. Devolver 1 unidad al inventario
+          await this.updateInventory(db, item.id, 1);
+          
+          if (item.quantity > 1) {
+              // Reducir cantidad
+              order.items = order.items.map((i, index) =>
+                  index === existingItemIndex ? { ...i, quantity: i.quantity - 1 } : i
+              );
+          } else {
+              // Eliminar ítem
+              order.items = order.items.filter(i => i.id !== menuItem.id);
+          }
+
+          // 2. Recalcular y guardar
+          const totals = this.calculateOrderTotals(order.items, order.discount);
+          order = { ...order, ...totals };
+          
+          if (order.items.length > 0) {
+            await setDoc(doc(this.getOrdersCollectionRef(db), orderId!), order);
+            return { success: true, newOrderId: null, message: `Ítem de ${table.name} removido.` };
+          } else {
+            // El pedido quedó vacío, limpiamos
+            await this.clearTableState(db, table.id, orderId!);
+            return { success: true, newOrderId: null, message: `Pedido de ${table.name} vacío. Mesa liberada.` };
+          }
+      }
+      return { success: false, newOrderId: null, message: "Ítem no encontrado en el pedido." };
+    }
+    return { success: false, newOrderId: null, message: "Acción no válida." };
+  }
+
+  /**
+   * Marca la mesa como 'NeedsPayment' (Para Cobrar) en Firestore.
+   */
+  public async requestPayment(db: Firestore, tableId: number): Promise<boolean> {
+    try {
+        await updateDoc(doc(this.getTablesCollectionRef(db), tableId.toString()), { status: 'NeedsPayment' });
+        return true;
+    } catch (e) {
+        console.error("Error al solicitar cuenta:", e);
+        return false;
+    }
+  }
+
+
+  /**
+   * PROCESO DE COBRO Y REPORTE (PERSISTENCIA)
+   */
+  public async processPaymentAndGenerateReport(db: Firestore, userId: string, order: Order, tableId: number): Promise<{ success: boolean, report: string }> {
+    // Aquí iría la integración con la pasarela de pagos
+    // ...
+    
+    // 1. Generar Reporte de Transacción (Guardado en la historia de ventas del usuario)
+    const salesHistoryRef = collection(db, `artifacts/${this.APP_ID}/users/${userId}/sales_history`);
+    const transactionRecord = {
+        ...order,
+        timestamp: new Date().toISOString(),
+        taxRate: this.TAX_RATE
+    };
+    await setDoc(doc(salesHistoryRef), transactionRecord);
+    
+    // 2. Limpiar la mesa y el pedido
+    await this.clearTableState(db, tableId, order.id);
+
+    const report = `
+      --- REPORTE DE TRANSACCIÓN ---
+      ID: ${order.id}
+      Mesa: ${tableId}
+      Subtotal Base: ${order.subtotal.toFixed(2)}
+      Descuento (${order.discount}%): -${(order.subtotal * order.discount / 100).toFixed(2)}
+      IVA (${this.TAX_RATE * 100}%): ${order.tax.toFixed(2)}
+      TOTAL Cobrado: ${order.total.toFixed(2)}
+      ------------------------------
+      (Guardado en Historia de Ventas de ${userId})
+    `;
+
+    return { success: true, report };
+  }
+  
+  /**
+   * Limpia el estado de la mesa y elimina el pedido de Firestore.
+   */
+  public async clearTableState(db: Firestore, tableId: number, orderId: string): Promise<void> {
+    try {
+        // 1. Resetear el estado de la mesa a 'Available'
+        await updateDoc(doc(this.getTablesCollectionRef(db), tableId.toString()), { status: 'Available', orderId: null });
+        // 2. Eliminar el pedido
+        await deleteDoc(doc(this.getOrdersCollectionRef(db), orderId));
+    } catch (e) {
+        console.error("Error al limpiar mesa:", e);
+    }
+  }
+
+  /**
+   * Inicializa la base de datos con datos de ejemplo si no existen.
+   */
+  public async initializeDatabase(db: Firestore): Promise<void> {
+    const tableData: Table[] = [
+        { id: 1, name: 'Mesa 1', status: 'Available', orderId: null },
+        { id: 2, name: 'Mesa 2', status: 'Available', orderId: null },
+        { id: 3, name: 'Mesa 3', status: 'Available', orderId: null },
+        { id: 4, name: 'Mesa 4', status: 'Available', orderId: null },
+    ];
+    
+    const menuData: Omit<MenuItem, 'id'>[] = [
+        { name: 'Tacos al Pastor', price: 9.99, inventory: 50 },
+        { name: 'Enchiladas Suizas', price: 12.50, inventory: 30 },
+        { name: 'Agua de Horchata', price: 3.00, inventory: 100 },
+        { name: 'Cerveza Artesanal', price: 6.50, inventory: 60 },
+        { name: 'Flan Casero', price: 5.00, inventory: 40 },
+        { name: 'Sopa Azteca', price: 7.99, inventory: 25 },
+    ];
+
+    try {
+        // Inicializar Mesas si no hay
+        const tablesSnapshot = await getDocs(this.getTablesCollectionRef(db));
+        if (tablesSnapshot.empty) {
+            console.log("Inicializando mesas...");
+            for (const table of tableData) {
+                await setDoc(doc(this.getTablesCollectionRef(db), table.id.toString()), table);
+            }
+        }
+        
+        // Inicializar Menú si no hay
+        const menuSnapshot = await getDocs(this.getMenuCollectionRef(db));
+        if (menuSnapshot.empty) {
+            console.log("Inicializando menú...");
+            for (const item of menuData) {
+                await setDoc(doc(this.getMenuCollectionRef(db)), item); // Firestore genera el ID
+            }
+        }
+    } catch (e) {
+        console.error("Error durante la inicialización de la DB:", e);
+    }
+  }
+}
+
+// --- COMPONENTE PRINCIPAL (FRONTEND / CAPA DE PRESENTACIÓN) ---
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [CommonModule, FormsModule], 
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `
+    <div class="flex flex-col h-screen bg-gray-50 font-sans">
+      <!-- Indicador de Carga/Conexión -->
+      @if (isLoading()) {
+        <div class="fixed inset-0 bg-gray-900 bg-opacity-70 flex items-center justify-center z-[100] text-white">
+          <div class="flex flex-col items-center">
+            <svg class="animate-spin -ml-1 mr-3 h-10 w-10 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+            </svg>
+            <p class="mt-4 text-lg font-semibold">Cargando datos de la base de datos...</p>
+          </div>
+        </div>
+      }
+
+      <!-- Notificación Simulada -->
+      @if (message()) {
+        <div [ngClass]="{'bg-green-500': message().type === 'success', 'bg-red-500': message().type === 'error', 'bg-blue-500': message().type === 'info'}" 
+             class="fixed top-0 left-1/2 -translate-x-1/2 z-50 p-3 text-white rounded-b-lg shadow-xl text-center transition-all duration-300">
+            {{ message().text }}
+        </div>
+      }
+      
+      <header class="bg-indigo-700 text-white shadow-lg p-4 flex justify-between items-center sticky top-0 z-10">
+        <h1 class="text-2xl font-bold">POS - El Buen Sabor 🌮 (Con Firestore)</h1>
+        <div class="flex items-center space-x-4 text-sm">
+            <span>Usuario ID:</span>
+            <span class="px-3 py-1 bg-indigo-500 rounded-full text-xs font-medium truncate" title="ID de Usuario">{{ userId() || '...' }}</span>
+        </div>
+      </header>
+
+      <main class="flex-1 flex overflow-hidden">
+        <!-- Panel de Gestión de Mesas (Izquierda) -->
+        <div class="w-full md:w-2/5 lg:w-1/3 bg-white border-r border-gray-200 p-6 overflow-y-auto">
+          <h2 class="text-xl font-semibold mb-6 text-gray-800 border-b pb-2">Gestión de Mesas</h2>
+          <div class="grid grid-cols-2 sm:grid-cols-3 gap-4">
+            <!-- Renderizado de Mesas -->
+            @for (table of tables(); track table.id) {
+              <button
+                (click)="selectTable(table)"
+                [attr.aria-label]="'Mesa ' + table.id"
+                class="flex flex-col items-center justify-center p-4 rounded-xl shadow-md transition duration-200 ease-in-out transform hover:scale-[1.02] active:scale-[0.98] focus:outline-none focus:ring-4"
+                [ngClass]="{
+                  'bg-green-100 text-green-800 border-green-400 hover:bg-green-200 focus:ring-green-100': table.status === 'Available',
+                  'bg-yellow-100 text-yellow-800 border-yellow-400 hover:bg-yellow-200 focus:ring-yellow-100': table.status === 'Occupied',
+                  'bg-red-100 text-red-800 border-red-400 hover:bg-red-200 focus:ring-red-100': table.status === 'NeedsPayment',
+                  'border-4 border-indigo-500 ring-2 ring-indigo-300 shadow-xl': activeTable()?.id === table.id
+                }"
+              >
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-8 w-8 mb-2" viewBox="0 0 20 20" fill="currentColor">
+                  <path fill-rule="evenodd" d="M5 4a3 3 0 013-3h4a3 3 0 013 3v2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2.586l-2.414 2.414A1 1 0 0110.586 16H3a1 1 0 01-1-1V5a1 1 0 011-1h2zm2 10a1 1 0 100-2 1 1 0 000 2z" clip-rule="evenodd" />
+                </svg>
+                <span class="text-lg font-bold">{{ table.name }}</span>
+                <span class="text-xs mt-1 font-medium italic">{{ getStatusName(table.status) }}</span>
+              </button>
+            }
+          </div>
+        </div>
+
+        <!-- Panel de Pedidos y Cobros (Derecha) -->
+        <div class="flex-1 p-6 bg-gray-100 overflow-y-auto">
+          @if (!activeTable()) {
+            <!-- Estado Inicial / Sin Mesa Seleccionada -->
+            <div class="flex flex-col items-center justify-center h-full text-gray-500">
+              <svg xmlns="http://www.w3.org/2000/svg" class="h-16 w-16 mb-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M7 15h1m4 0h1m-9 0h1a3 3 0 003 3h2a3 3 0 003-3h1m-10-6h18a2 2 0 012 2v6a2 2 0 01-2 2H3a2 2 0 01-2-2v-6a2 2 0 012-2z" />
+              </svg>
+              <p class="text-xl font-medium">Selecciona una mesa para tomar el pedido o hacer el cobro.</p>
+              <p class="text-sm mt-2">Los datos (mesas, menú, pedidos) se guardan en la base de datos Firestore.</p>
+            </div>
+          } @else {
+            <h2 class="text-2xl font-bold mb-4 text-indigo-700">Mesa: {{ activeTable()!.name }}</h2>
+
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <!-- Columna 1: Menú (Toma de Pedidos) -->
+              <div class="lg:col-span-2 bg-white p-4 rounded-xl shadow-lg h-min">
+                <h3 class="text-xl font-semibold mb-4 text-gray-800 border-b pb-2">Menú de Hoy (Inventario: {{ isLoading() ? '...' : 'Listo' }})</h3>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-96 overflow-y-auto pr-2">
+                  @for (item of menu(); track item.id) {
+                    <div class="flex justify-between items-center bg-gray-50 p-3 rounded-lg border">
+                      <div>
+                        <p class="font-medium text-gray-900">{{ item.name }}</p>
+                        <p class="text-sm text-indigo-600 font-bold">{{ item.price | currency:'USD':'symbol':'1.2-2' }}</p>
+                        <p class="text-xs text-gray-500">Stock: {{ item.inventory }}</p>
+                      </div>
+                      <button
+                        (click)="addItemToOrder(item)"
+                        [disabled]="item.inventory <= 0"
+                        class="px-4 py-2 text-white rounded-lg shadow transition duration-150 text-sm font-medium disabled:bg-gray-400 disabled:cursor-not-allowed"
+                        [ngClass]="item.inventory > 0 ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-gray-400'"
+                      >
+                        @if (item.inventory > 0) {
+                            Añadir
+                        } @else {
+                            Agotado
+                        }
+                      </button>
+                    </div>
+                  }
+                </div>
+              </div>
+
+              <!-- Columna 2: Detalle del Pedido y Cobro -->
+              <div class="bg-white p-4 rounded-xl shadow-lg flex flex-col h-full">
+                <h3 class="text-xl font-semibold mb-4 text-gray-800 border-b pb-2">Detalle del Pedido</h3>
+
+                <!-- Lista de Ítems del Pedido -->
+                <div class="flex-1 space-y-3 overflow-y-auto pr-2">
+                  @if (activeOrder() && activeOrder()!.items.length > 0) {
+                    @for (item of activeOrder()!.items; track item.id) {
+                      <div class="flex justify-between items-center border-b pb-2">
+                        <div class="flex items-center space-x-2">
+                            <span class="text-lg font-bold w-6 text-center text-indigo-600">{{ item.quantity }}x</span>
+                            <p class="font-medium text-gray-700">{{ item.name }}</p>
+                        </div>
+                        <div class="flex items-center space-x-2">
+                            <span class="font-semibold text-gray-800 w-16 text-right">{{ (item.price * item.quantity) | currency:'USD':'symbol':'1.2-2' }}</span>
+                            <button (click)="removeItemFromOrder(item)" class="text-red-500 hover:text-red-700 p-1 rounded-full bg-red-100">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                            </button>
+                        </div>
+                      </div>
+                    }
+                  } @else {
+                    <p class="text-center text-gray-400 py-10">El pedido está vacío.</p>
+                  }
+                </div>
+
+                <!-- Descuento -->
+                <div class="mt-4 pt-4 border-t border-gray-100">
+                    <label class="block text-sm font-medium text-gray-700 mb-2">Descuento (%)</label>
+                    <input 
+                        type="number" 
+                        [(ngModel)]="discountInput" 
+                        (blur)="applyDiscount()"
+                        min="0" max="100" 
+                        placeholder="0" 
+                        class="w-full p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 text-lg text-right"
+                    >
+                </div>
+
+                <!-- Resumen y Botones de Cobro -->
+                <div class="mt-4 pt-4 border-t-2 border-dashed border-gray-200">
+                    @if (activeOrder()) {
+                        <div class="space-y-2 text-sm text-gray-700">
+                            <div class="flex justify-between font-medium">
+                                <span>Subtotal:</span>
+                                <span>{{ activeOrder()!.subtotal | currency:'USD':'symbol':'1.2-2' }}</span>
+                            </div>
+                            <div class="flex justify-between font-medium text-red-600">
+                                <!-- Cálculo del monto del descuento para mostrar en la UI -->
+                                <span>Descuento ({{ activeOrder()!.discount }}%):</span>
+                                <span>-{{ (activeOrder()!.subtotal * activeOrder()!.discount / 100) | currency:'USD':'symbol':'1.2-2' }}</span>
+                            </div>
+                            <div class="flex justify-between font-medium">
+                                <span>Subtotal Neto:</span>
+                                <span>{{ (activeOrder()!.subtotal * (1 - activeOrder()!.discount / 100)) | currency:'USD':'symbol':'1.2-2' }}</span>
+                            </div>
+                            <div class="flex justify-between font-medium">
+                                <span>IVA (15%):</span>
+                                <span>{{ activeOrder()!.tax | currency:'USD':'symbol':'1.2-2' }}</span>
+                            </div>
+                            <div class="flex justify-between font-bold text-xl text-green-700 mt-3 pt-2 border-t">
+                                <span>TOTAL:</span>
+                                <span>{{ activeOrder()!.total | currency:'USD':'symbol':'1.2-2' }}</span>
+                            </div>
+                        </div>
+
+                        <div class="mt-6 space-y-3">
+                            <!-- Botón para solicitar la cuenta -->
+                            @if (activeTable()!.status === 'Occupied') {
+                                <button (click)="requestPayment()" class="w-full py-3 bg-blue-600 text-white font-semibold rounded-lg shadow-md hover:bg-blue-700 transition duration-150">
+                                    Solicitar Cuenta
+                                </button>
+                            }
+
+                            <!-- Botón para Cobrar -->
+                            @if (activeTable()!.status === 'NeedsPayment' || (activeTable()!.status === 'Occupied' && activeOrder()!.items.length > 0)) {
+                                <button (click)="processPayment()" class="w-full py-3 bg-green-600 text-white font-semibold rounded-lg shadow-md hover:bg-green-700 transition duration-150">
+                                    Cobrar ({{ activeOrder()!.total | currency:'USD':'symbol':'1.2-2' }})
+                                </button>
+                            }
+                        </div>
+                    }
+                </div>
+              </div>
+            </div>
+          }
+        </div>
+      </main>
+    </div>
+  `,
+  styles: [`
+    ::-webkit-scrollbar {
+        width: 6px;
+        height: 6px;
+    }
+    ::-webkit-scrollbar-thumb {
+        background-color: #d1d5db; /* gray-300 */
+        border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+        background-color: #9ca3af; /* gray-400 */
+    }
+    ::-webkit-scrollbar-track {
+        background: #f3f4f6; /* gray-100 */
+    }
+  `]
+})
+export class App implements OnInit, OnDestroy {
+  private backend = new PosBackendService();
+  
+  // --- Estado de la DB y Auth ---
+  private app: FirebaseApp | undefined;
+  private db: Firestore | undefined;
+  private auth: Auth | undefined;
+  private authUnsubscribe: AuthUnsubscribe | undefined;
+  private firestoreUnsubscribes: FirestoreUnsubscribe[] = [];
+
+  isAuthReady = signal(false);
+  userId = signal<string | null>(null);
+  isLoading = signal(true); // Control de carga de datos iniciales
+
+  // --- Estado de la Aplicación (UI / Datos de Firestore) ---
+  tables = signal<Table[]>([]);
+  menu = signal<MenuItem[]>([]);
+  ordersMap = signal<{[key: string]: Order}>({}); // Mapa de órdenes activas
+
+  // ID de la mesa actualmente seleccionada
+  activeTableId = signal<number | null>(null);
+
+  // Estado para el campo de descuento (ngModel)
+  discountInput: number | null = null;
+  
+  // Mensaje de notificación simulado (reemplaza alert())
+  message = signal<{text: string, type: 'success' | 'error' | 'info'} | null>(null);
+
+
+  // --- Computed Signals (Estado Derivado) ---
+
+  activeTable = computed(() => {
+    const id = this.activeTableId();
+    return id ? this.tables().find(t => t.id === id) : null;
+  });
+
+  activeOrder = computed(() => {
+    const table = this.activeTable();
+    const orderId = table?.orderId;
+    return orderId ? this.ordersMap()[orderId] : null;
+  });
+  
+  // --- Ciclo de Vida y Inicialización ---
+  async ngOnInit(): Promise<void> {
+    this.showNotification("Conectando a Firestore y autenticando...", 'info');
+    
+    // 1. Inicializar Firebase
+    try {
+      const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+      this.app = initializeApp(firebaseConfig);
+      this.db = getFirestore(this.app);
+      this.auth = getAuth(this.app);
+      
+      // 2. Autenticación (con token custom o anónima)
+      const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+      if (initialAuthToken) {
+        await signInWithCustomToken(this.auth, initialAuthToken);
+      } else {
+        await signInAnonymously(this.auth);
+      }
+      
+      // 3. Listener de estado de autenticación (Para obtener el userId)
+      this.authUnsubscribe = this.auth.onAuthStateChanged(user => {
+        if (user) {
+          this.userId.set(user.uid);
+          this.isAuthReady.set(true);
+          this.showNotification(`¡Conexión y autenticación exitosa! ID: ${user.uid.substring(0, 8)}...`, 'success');
+          this.setupFirestoreListeners();
+        } else {
+          this.isAuthReady.set(true);
+          this.userId.set(null);
+          this.isLoading.set(false);
+          this.showNotification("Sesión no autenticada. Usando modo anónimo.", 'error');
+        }
+      });
+      
+    } catch (e) {
+      console.error("Error al inicializar Firebase:", e);
+      this.showNotification("Error crítico al iniciar la DB. Revisa la consola.", 'error');
+      this.isLoading.set(false);
+    }
+  }
+
+  ngOnDestroy(): void {
+    if (this.authUnsubscribe) this.authUnsubscribe();
+    this.firestoreUnsubscribes.forEach(unsub => unsub());
+  }
+  
+  // --- Configuración de Escuchadores de Firestore (Data Layer) ---
+  setupFirestoreListeners(): void {
+    const db = this.db!;
+    
+    this.backend.initializeDatabase(db); // Inicializar datos de ejemplo si es la primera vez
+    
+    // 1. Escuchar Mesas
+    const tablesUnsub = onSnapshot(collection(db, `artifacts/${this.backend['APP_ID']}/public/data/tables`), (snapshot) => {
+      this.isLoading.set(true);
+      const tables: Table[] = snapshot.docs.map(doc => ({ id: parseInt(doc.id, 10), ...doc.data() } as Table));
+      this.tables.set(tables.sort((a, b) => a.id - b.id));
+      this.isLoading.set(false);
+    });
+    this.firestoreUnsubscribes.push(tablesUnsub);
+    
+    // 2. Escuchar Menú e Inventario
+    const menuUnsub = onSnapshot(collection(db, `artifacts/${this.backend['APP_ID']}/public/data/menu`), (snapshot) => {
+      this.isLoading.set(true);
+      const menu: MenuItem[] = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as MenuItem));
+      this.menu.set(menu);
+      this.isLoading.set(false);
+    });
+    this.firestoreUnsubscribes.push(menuUnsub);
+
+    // 3. Escuchar Órdenes
+    const ordersUnsub = onSnapshot(collection(db, `artifacts/${this.backend['APP_ID']}/public/data/orders`), (snapshot) => {
+      this.isLoading.set(true);
+      const orders: {[key: string]: Order} = {};
+      snapshot.docs.forEach(doc => {
+          orders[doc.id] = { id: doc.id, ...doc.data() } as Order;
+      });
+      this.ordersMap.set(orders);
+      this.isLoading.set(false);
+      
+      // Sincronizar el input de descuento al cargar órdenes (si la mesa activa tiene un pedido)
+      this.initDiscountInput(); 
+    });
+    this.firestoreUnsubscribes.push(ordersUnsub);
+  }
+
+  // Sincronizar el input de descuento con el estado del pedido al seleccionar la mesa
+  initDiscountInput(): void {
+      const order = this.activeOrder();
+      this.discountInput = order ? order.discount : null;
+  }
+
+  // --- Funciones de Utilidad ---
+
+  /**
+   * Muestra un mensaje temporal en la UI.
+   */
+  showNotification(text: string, type: 'success' | 'error' | 'info' = 'success'): void {
+    this.message.set({ text, type });
+    setTimeout(() => this.message.set(null), 3000);
+  }
+
+  /**
+   * Obtiene el nombre del estado de la mesa en español.
+   */
+  getStatusName(status: TableStatus): string {
+    switch (status) {
+      case 'Available':
+        return 'Disponible';
+      case 'Occupied':
+        return 'Ocupada';
+      case 'NeedsPayment':
+        return 'Para Cobrar';
+      default:
+        return 'Desconocido';
+    }
+  }
+  
+  // --- Gestión de Mesas (Capa de Presentación) ---
+
+  /**
+   * Selecciona una mesa y carga su estado.
+   */
+  selectTable(table: Table): void {
+    const newId = this.activeTableId() === table.id ? null : table.id;
+    this.activeTableId.set(newId);
+    
+    if (newId) {
+        // La sincronización del descuento se hace automáticamente en el listener de órdenes
+    } else {
+        this.discountInput = null;
+    }
+  }
+
+  // --- Lógica de Pedidos (Interacción con el Backend Simulado) ---
+
+  /**
+   * Aplica el descuento al pedido activo (pasa la lógica al Backend).
+   */
+  async applyDiscount(): Promise<void> {
+    if (!this.db || this.isLoading()) return;
+    const table = this.activeTable();
+    const order = this.activeOrder();
+    if (!table || !order) return;
+
+    this.isLoading.set(true);
+    const discount = this.discountInput ?? 0;
+    
+    const result = await this.backend.updateOrder(
+        this.db, table, this.menu()[0], this.ordersMap(), 'setDiscount', discount
+    );
+
+    if (result.success) {
+        this.showNotification(`Descuento de ${discount}% aplicado a ${table.name}.`, 'success');
+    } else {
+        this.showNotification(`Error al aplicar descuento: ${result.message}`, 'error');
+    }
+    this.isLoading.set(false);
+  }
+
+  /**
+   * Añade un ítem al pedido activo.
+   */
+  async addItemToOrder(menuItem: MenuItem): Promise<void> {
+    if (!this.db || this.isLoading()) return;
+    const table = this.activeTable();
+    if (!table) return;
+
+    this.isLoading.set(true);
+    
+    // Llamada al método de lógica de negocio del Backend simulado
+    const result = await this.backend.updateOrder(
+        this.db, table, menuItem, this.ordersMap(), 'add'
+    );
+    
+    if (result.success) {
+        this.showNotification(`"${menuItem.name}" añadido a ${table.name}.`, 'success');
+    } else {
+        this.showNotification(result.message, 'error');
+    }
+    this.isLoading.set(false);
+  }
+
+  /**
+   * Elimina un ítem del pedido activo o reduce su cantidad.
+   */
+  async removeItemFromOrder(orderItem: OrderItem): Promise<void> {
+    if (!this.db || this.isLoading()) return;
+    const table = this.activeTable();
+    if (!table) return;
+
+    this.isLoading.set(true);
+    
+    // Llamada al método de lógica de negocio del Backend simulado
+    const result = await this.backend.updateOrder(
+        this.db, table, orderItem, this.ordersMap(), 'remove'
+    );
+
+    if (result.success) {
+        this.showNotification(result.message, 'success');
+        // Si la mesa se liberó (el pedido quedó vacío), deseleccionarla
+        if (result.message.includes('Mesa liberada')) {
+            this.activeTableId.set(null);
+            this.discountInput = null;
+        }
+    } else {
+        this.showNotification(result.message, 'error');
+    }
+    this.isLoading.set(false);
+  }
+
+  // --- Gestión de Cobros (Interacción con el Backend Simulado) ---
+
+  /**
+   * Marca la mesa como 'NeedsPayment' (Para Cobrar).
+   */
+  async requestPayment(): Promise<void> {
+    if (!this.db || this.isLoading()) return;
+    const table = this.activeTable();
+    if (table && table.status === 'Occupied') {
+      this.isLoading.set(true);
+      const success = await this.backend.requestPayment(this.db, table.id);
+      if (success) {
+        this.showNotification(`Cuenta solicitada para ${table.name}.`, 'success');
+      } else {
+        this.showNotification(`Error al marcar ${table.name} para cobro.`, 'error');
+      }
+      this.isLoading.set(false);
+    }
+  }
+
+  /**
+   * Simula el proceso de cobro y resetea la mesa (operación final de persistencia).
+   */
+  async processPayment(): Promise<void> {
+    if (!this.db || !this.userId() || this.isLoading()) return;
+
+    const table = this.activeTable();
+    const order = this.activeOrder();
+
+    if (!table || !order || order.items.length === 0) {
+      this.showNotification("Error: No hay pedido válido para cobrar.", 'error');
+      return;
+    }
+    
+    this.isLoading.set(true);
+
+    // Pasa la lógica de cobro y reporte al Backend simulado
+    const { success, report } = await this.backend.processPaymentAndGenerateReport(
+        this.db, this.userId()!, order, table.id
+    );
+
+    if (success) {
+        const formattedTotal = new Intl.NumberFormat('en-US', {
+            style: 'currency',
+            currency: 'USD',
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2
+        }).format(order.total);
+
+        this.showNotification(`Cobro exitoso de ${formattedTotal}. ¡${table.name} liberada!`, 'success');
+        console.log(report); // Mostrar el reporte en consola (simulación de reporte de backend)
+
+        // Limpiar el estado en el frontend
+        this.activeTableId.set(null);
+        this.discountInput = null;
+    } else {
+        this.showNotification(`Error en el cobro: ${report}`, 'error');
+    }
+    this.isLoading.set(false);
+  }
+}
